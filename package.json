@@ -8,6 +8,7 @@
     "build": "vue-tsc && vite build",
     "preview": "vite preview",
     "type-check": "vue-tsc --noEmit",
+    "audit": "pnpm audit --registry=https://registry.npmjs.org --audit-level=moderate",
     "lint": "eslint . --cache",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write \"src/**/*.{ts,vue,css}\""

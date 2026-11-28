@@ -13,6 +13,12 @@ const router = createRouter({
       name: 'map-3d',
       component: () => import('@/views/Map3D.vue'),
     },
+    // 未知路径回到首页，避免空白页
+    {
+      path: '/:pathMatch(.*)*',
+      name: 'not-found',
+      redirect: '/',
+    },
   ],
 })
 

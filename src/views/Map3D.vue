@@ -23,10 +23,15 @@ import Graphic from '@arcgis/core/Graphic'
 import Polygon from '@arcgis/core/geometry/Polygon'
 import SimpleFillSymbol from '@arcgis/core/symbols/SimpleFillSymbol'
 import SimpleLineSymbol from '@arcgis/core/symbols/SimpleLineSymbol'
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useSceneView } from '@/composables/useEsriView'
 import { createTiandituLayers, type TiandituLayerOptions } from '@/map/tianditu'
-import { flattenPolygonRings, type GeoJSONFeatureCollection } from '@/map/geojson'
+import {
+  flattenPolygonRings,
+  parseFeatureCollection,
+  GEOJSON_LIMITS,
+  type GeoJSONFeatureCollection,
+} from '@/map/geojson'
 
 const mapdiv = ref<HTMLDivElement | null>(null)
 const isFlying = ref(false)
@@ -34,8 +39,15 @@ const isHighlighting = ref(false)
 const isHighlighted = ref(false)
 
 const HIGHLIGHT_LAYER_ID = 'region-highlight'
+/** 行政区划代码只允许 6 位数字，避免任意字符串被拼进外部请求 URL */
+const ADCODE_PATTERN = /^\d{6}$/
+const FETCH_TIMEOUT_MS = 10_000
+
 let pulseHandle: number | null = null
 let highlightGraphic: Graphic | null = null
+/** 高亮请求序号：用于丢弃过期响应（快速连点 / 组件卸载后到达的数据） */
+let highlightRequestId = 0
+let highlightAbort: AbortController | null = null
 
 // 北京 / 上海 坐标
 const BEIJING: [number, number] = [116.4, 39.9]
@@ -119,21 +131,112 @@ function createHighlightSymbol(outlineOpacity: number): SimpleFillSymbol {
 }
 
 /**
+ * 读取响应体并强制大小上限。
+ * 直接用 res.json() 无法防御超大响应，第三方接口异常时可能耗尽内存 / 卡死主线程。
+ */
+async function readTextWithLimit(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) {
+    const text = await res.text()
+    if (text.length > maxBytes) throw new Error('响应体超过大小限制')
+    return text
+  }
+
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error('响应体超过大小限制')
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(merged)
+}
+
+/** 拉取并校验行政区划 GeoJSON（超时、大小上限、结构校验） */
+async function fetchRegionGeoJSON(
+  adcode: string,
+  signal: AbortSignal,
+): Promise<GeoJSONFeatureCollection> {
+  const res = await fetch(`https://geo.datav.aliyun.com/areas_v3/bound/${adcode}_full.json`, {
+    signal,
+    // 不携带任何凭据，也不把当前页面地址泄露给第三方
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+    cache: 'force-cache',
+  })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+
+  const contentType = res.headers.get('content-type') ?? ''
+  if (!contentType.includes('json')) {
+    throw new Error(`意外的响应类型: ${contentType || '未知'}`)
+  }
+
+  const declared = Number(res.headers.get('content-length') ?? 0)
+  if (Number.isFinite(declared) && declared > GEOJSON_LIMITS.maxBytes) {
+    throw new Error('响应体超过大小限制')
+  }
+
+  const text = await readTextWithLimit(res, GEOJSON_LIMITS.maxBytes)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error('响应不是合法 JSON')
+  }
+
+  const collection = parseFeatureCollection(parsed)
+  if (!collection) throw new Error('GeoJSON 数据结构非法')
+  return collection
+}
+
+/**
  * 从 DataV API 获取行政区划边界 GeoJSON，高亮并飞入
  */
 async function highlightRegion(adcode: string, name: string) {
   const view = getView()
   const map = getMap()
   if (!view || !map) return
+
+  if (!ADCODE_PATTERN.test(adcode)) {
+    console.error(`高亮 ${name} 失败: adcode 非法`)
+    return
+  }
+
+  // clearHighlight 会递增请求序号并中止上一次请求，因此旧响应不会覆盖新状态
   clearHighlight()
+  const requestId = highlightRequestId
+
+  const controller = new AbortController()
+  highlightAbort = controller
   isHighlighting.value = true
 
   try {
-    const res = await fetch(`https://geo.datav.aliyun.com/areas_v3/bound/${adcode}_full.json`)
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const data = (await res.json()) as GeoJSONFeatureCollection
+    const data = await fetchRegionGeoJSON(
+      adcode,
+      AbortSignal.any([controller.signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]),
+    )
+    if (requestId !== highlightRequestId) return
 
-    const geometry = data.features[0].geometry
+    const geometry = data.features[0]?.geometry
+    if (!geometry) throw new Error('GeoJSON 中没有可用的多边形')
+
     const polygon = new Polygon({
       rings: flattenPolygonRings(geometry),
       spatialReference: { wkid: 4326 },
@@ -156,20 +259,33 @@ async function highlightRegion(adcode: string, name: string) {
     )
 
     // 边界脉冲动画（呼吸灯效果）
-    startPulse()
+    if (requestId === highlightRequestId) startPulse()
   } catch (error) {
+    // 被新请求或卸载中止时静默退出，不误报错误
+    if (requestId !== highlightRequestId) return
     console.error(`高亮 ${name} 失败:`, error)
   } finally {
-    isHighlighting.value = false
+    if (requestId === highlightRequestId) {
+      isHighlighting.value = false
+      if (highlightAbort === controller) highlightAbort = null
+    }
   }
 }
 
 /** 边界轮廓呼吸灯动画（每帧重新赋值 symbol 以触发重绘） */
 function startPulse() {
+  if (pulseHandle !== null) return
+
   let opacity = 0.5
   let direction = 1
 
   const tick = () => {
+    // 图层已清除 / 组件已卸载时停止动画，避免 rAF 空转
+    if (!highlightGraphic) {
+      pulseHandle = null
+      return
+    }
+
     opacity += direction * 0.02
     if (opacity >= 1) {
       opacity = 1
@@ -180,16 +296,19 @@ function startPulse() {
       direction = 1
     }
 
-    if (highlightGraphic) {
-      highlightGraphic.symbol = createHighlightSymbol(opacity)
-    }
+    highlightGraphic.symbol = createHighlightSymbol(opacity)
     pulseHandle = requestAnimationFrame(tick)
   }
-  tick()
+
+  pulseHandle = requestAnimationFrame(tick)
 }
 
-/** 清除高亮 */
+/** 清除高亮（同时作废进行中的请求） */
 function clearHighlight() {
+  highlightRequestId += 1
+  highlightAbort?.abort()
+  highlightAbort = null
+
   if (pulseHandle !== null) {
     cancelAnimationFrame(pulseHandle)
     pulseHandle = null
@@ -207,7 +326,9 @@ function highlightBeijing() {
   highlightRegion('110000', '北京')
 }
 
-onUnmounted(clearHighlight)
+// onBeforeUnmount 早于 useSceneView 内部的 onUnmounted，
+// 确保先停止动画 / 中止请求，再销毁视图
+onBeforeUnmount(clearHighlight)
 </script>
 
 <style scoped>

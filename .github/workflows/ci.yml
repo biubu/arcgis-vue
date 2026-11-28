@@ -27,6 +27,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Audit dependencies
+        run: pnpm audit --registry=https://registry.npmjs.org --audit-level=high
+
       - name: Lint
         run: pnpm lint
 

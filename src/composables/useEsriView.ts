@@ -43,7 +43,17 @@ function useEsriView<T extends MapView | SceneView>(
   })
 
   onUnmounted(() => {
-    view?.destroy()
+    // 先销毁视图释放 WebGL 上下文，再清理地图图层引用
+    try {
+      view?.destroy()
+    } catch (error) {
+      console.error('[useEsriView] 销毁视图失败:', error)
+    }
+    try {
+      map?.removeAll()
+    } catch (error) {
+      console.error('[useEsriView] 清理图层失败:', error)
+    }
     view = null
     map = null
   })
